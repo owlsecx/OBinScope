@@ -1,0 +1,13 @@
+#!/usr/bin/env xdg-open
+
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OBinScope
+Comment=Static executable triage analyzer — PE / ELF / Mach-O headers, mitigations, packers, IOCs
+Exec=OBinScope
+Icon=/usr/share/icons/Owl.png
+Terminal=true
+Categories=OForensics;
+Keywords=OBinScope;owlsec;security;binary;PE;ELF;Mach-O;forensics;static;
+StartupNotify=true
