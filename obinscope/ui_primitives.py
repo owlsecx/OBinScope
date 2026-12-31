@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from . import app as ui
-from . import __author__, __version__, __website__
+from .identity import __author__, __version__, __website__
 from .ansi_colour_system import C, _strip_ansi, color, terminal_width
 
 def banner() -> None:
@@ -100,32 +100,17 @@ def wrap_print(text: str, indent: int = 6, clr: str = C.DIM) -> None:
 
 def ask(prompt: str, default: str = "") -> str:
     suffix = f" [{default}]" if default else ""
-    try:
-        v = input(color(f"  [»] {prompt}{suffix}: ", C.CYAN)).strip()
-    except EOFError:
-        v = ""
-    return v or default
+    return input(color(f"  [»] {prompt}{suffix}: ", C.CYAN)).strip() or default
 
 
 def confirm(prompt: str, default: bool = False) -> bool:
     d = "Y/n" if default else "y/N"
-    try:
-        v = input(color(f"  [»] {prompt} [{d}]: ", C.YELLOW)).strip().lower()
-    except EOFError:
-        v = ""
+    v = input(color(f"  [»] {prompt} [{d}]: ", C.YELLOW)).strip().lower()
     if not v:
         return default
     return v in ("y", "yes")
 
 
-def menu_choice(options: Dict[str, str], prompt: str = "Choose") -> Optional[str]:
-    for k, v in options.items():
-        print(f"  {color('['+k+']', C.GREEN)}  {color(v, C.WHITE)}")
-    print()
-    ch = input(color(f"  [»] {prompt}: ", C.CYAN)).strip().upper()
-    if ch not in options:
-        err("Invalid choice."); return None
-    return ch
 
 
 class Spinner:
@@ -159,5 +144,3 @@ class Spinner:
             sys.stdout.flush()
 
 
-def set_no_color(flag: bool = True) -> None:
-    ui._NO_COLOR = flag

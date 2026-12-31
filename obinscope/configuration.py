@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from .finding_model_rule_catalog import SEVERITIES
 import json
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from .ui_primitives import err
 
@@ -27,22 +28,37 @@ _DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+CONFIG_PROBLEMS: List[str] = []
+
+def usable(key: str, value: Any) -> bool:
+    old = _DEFAULT_CONFIG[key]
+    if isinstance(old, bool) or isinstance(value, bool):
+        return type(value) is type(old)
+    if key == "entropy_threshold":
+        return isinstance(value, (int, float)) and 0 < value <= 8
+    if isinstance(old, int):
+        return isinstance(value, int) and value > 0
+    if key == "min_severity":
+        return value in SEVERITIES
+    return isinstance(value, str) and bool(value)
+
 def load_config() -> Dict[str, Any]:
     cfg = dict(_DEFAULT_CONFIG)
     try:
         if _CONFIG_FILE.exists():
-            with open(_CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                for k, v in data.items():
-                    if k in cfg and isinstance(v, type(cfg[k])):
-                        cfg[k] = v
-                    elif k in cfg and isinstance(cfg[k], float) and isinstance(v, int):
-                        cfg[k] = float(v)
-    except (OSError, ValueError):
-        pass
+            data = json.loads(_CONFIG_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("an object with settings is expected")
+            for k, v in data.items():
+                if k not in cfg:
+                    CONFIG_PROBLEMS.append(f"unknown setting: {k}")
+                elif not usable(k, v):
+                    CONFIG_PROBLEMS.append(f"{k}: {v!r} cannot be used, {cfg[k]!r} is")
+                else:
+                    cfg[k] = v
+    except (OSError, ValueError) as e:
+        CONFIG_PROBLEMS.append(f"{_CONFIG_FILE} not read, defaults are used: {e}")
     return cfg
-
 
 def save_config(cfg: Dict[str, Any]) -> bool:
     try:

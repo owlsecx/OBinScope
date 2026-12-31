@@ -58,6 +58,7 @@ DF_BIND_NOW, DF_1_NOW, DF_1_PIE = 0x8, 0x1, 0x08000000
 
 
 STD_INTERPRETERS = {
+    "/lib64/ld-linux-loongarch-lp64d.so.1", "/lib/ld-linux-riscv32-ilp32d.so.1", "/lib/ld-linux-mipsn8.so.1", "/lib64/ld-linux-mipsn8.so.1", "/lib/ld-linux-aarch64_be.so.1",
     "/lib/ld-linux-aarch64.so.1", "/lib/ld-linux-armhf.so.3", "/lib/ld-linux-riscv64-lp64d.so.1", "/lib/ld-linux.so.2",
     "/lib/ld-linux.so.3", "/lib/ld-musl-aarch64.so.1", "/lib/ld-musl-armhf.so.1", "/lib/ld-musl-i386.so.1",
     "/lib/ld-musl-riscv64.so.1", "/lib/ld-musl-x86_64.so.1", "/lib/ld.so.1", "/lib/ld64.so.1",
@@ -225,6 +226,8 @@ def parse_elf(data: bytes) -> Dict[str, Any]:
                 return out
             esz = 24 if is64 else 16
             n = min(sec["size"] // esz, cap)
+            if n < sec["size"] // esz:
+                w.append(f"only {n:,} of {sec['size'] // esz:,} symbols were read")
             for i in range(n):
                 o = sec["offset"] + i * esz
                 try:
@@ -243,13 +246,15 @@ def parse_elf(data: bytes) -> Dict[str, Any]:
         secs = r["sections"]
         dsym = next((s for s in secs if s["type_raw"] == 11), None)
         if dsym and 0 <= dsym["link"] < len(secs):
-            r["dynsyms"] = read_syms(dsym, secs[dsym["link"]], 20000)
+            r["dynsyms"] = read_syms(dsym, secs[dsym["link"]], 200000)
         ssym = next((s for s in secs if s["type_raw"] == 2), None)
         r["has_symtab"] = ssym is not None
+        st_names: set = set()
         r["symtab_count"] = 0
         if ssym and 0 <= ssym["link"] < len(secs):
-            st = read_syms(ssym, secs[ssym["link"]], 50000)
+            st = read_syms(ssym, secs[ssym["link"]], 200000)
             r["symtab_count"] = len(st)
+            st_names = {s["name"] for s in st}
             r["symtab_names"] = [s["name"] for s in st if s["type"] == 2][:200]
         if not r["dynsyms"] and strtab_off is not None:
             sym_va = next((v for tg, v in dyn_entries if tg == DT_SYMTAB), None)
@@ -281,9 +286,7 @@ def parse_elf(data: bytes) -> Dict[str, Any]:
                                if s["defined"] and s["bind"] in (1, 2)})[:2000]
         stack = next((s for s in r["segments"] if s["type_raw"] == 0x6474E551), None)
         relro = any(s["type_raw"] == 0x6474E552 for s in r["segments"])
-        allnames = set(r["imports"]) | set(r.get("symtab_names", []))
-        if not r["dynsyms"] and r.get("has_symtab"):
-            allnames |= set(r.get("symtab_names", []))
+        allnames = set(r["imports"]) | st_names
         is_dyn = h["type_raw"] == 3
         has_interp = bool(r["interpreter"])
         r["security"] = {
@@ -297,7 +300,7 @@ def parse_elf(data: bytes) -> Dict[str, Any]:
             "fortify": sorted(n for n in allnames if FORTIFY_RE.match(n) and n != "__stack_chk_fail")[:20],
             "rpath": r["rpath"], "runpath": r["runpath"],
             "stripped": not r.get("has_symtab", False),
-            "static": not dyn_seg and not has_interp,
+            "static": not has_interp and not r["needed"] and not (is_dyn and not r["dynamic"]["pie_flag"]),
         }
         r["packer"] = ""
         if b"UPX!" in data[:4096] or b"$Info: This file is packed with the UPX" in data:
@@ -312,6 +315,9 @@ def parse_elf(data: bytes) -> Dict[str, Any]:
         r["fatal"] = str(e)
     return r
 
+
+# nothing in the file, or a table of hashes or addresses: dense by nature
+_DENSE = {5, 8, 19, 0x6FFFFFF6}
 
 def elf_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
     ff: List[Dict[str, str]] = []
@@ -338,7 +344,7 @@ def elf_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
         paths = sec.get("rpath", []) + sec.get("runpath", [])
         if paths:
             joined = ":".join(paths)
-            bad = any(p == "" or p == "." or not p.startswith(("/", "$ORIGIN")) or p.startswith(("/tmp", "/var/tmp", "/dev/shm", "/home"))
+            bad = any(p == "" or p == "." or not p.startswith(("/", "$ORIGIN", "${ORIGIN}")) or p.startswith(("/tmp", "/var/tmp", "/dev/shm", "/home"))
                       for p in joined.split(":"))
             ff.append(finding("ELF-006", "RPATH=" + ":".join(sec.get("rpath", [])) + " RUNPATH=" +
                               ":".join(sec.get("runpath", [])), severity=None if bad else "low"))
@@ -360,13 +366,13 @@ def elf_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
     if hits.get("dynamic"):
         ff.append(finding("ELF-010", "", ", ".join(sorted(hits["dynamic"]))))
     if hits.get("network"):
-        sev = "medium" if hits.get("exec") and {"connect", "socket"} <= set(hits["network"]) else None
-        ff.append(finding("ELF-013", "", ", ".join(sorted(hits["network"])), severity=sev))
+        ff.append(finding("ELF-013", "", ", ".join(sorted(hits["network"]))))
     priv = set(hits.get("privilege", []))
     tam = set(hits.get("tamper", []))
     if priv & {"setuid", "setreuid", "setresuid", "setgid"} or tam & {"memfd_create", "init_module",
                                                                       "finit_module", "process_vm_writev"}:
-        ff.append(finding("ELF-016", "", ", ".join(sorted(priv | (tam - {"unlink", "kill", "mprotect"})))))
+        ff.append(finding("ELF-016", "", ", ".join(sorted(priv | (tam - {"unlink", "kill", "mprotect"}))),
+                          severity="medium" if tam & {"init_module", "finit_module", "process_vm_writev"} else None))
     interp = r.get("interpreter", "")
     if interp and interp not in STD_INTERPRETERS:
         sev = "high" if interp.startswith(("/tmp", "/dev/shm", "/var/tmp", "/home", ".")) else "medium"
@@ -378,8 +384,11 @@ def elf_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
     if r.get("packer"):
         ff.append(finding("ELF-015", r["packer"] + " signature found"))
     for s in r.get("sections", []):
-        if s["entropy"] >= thresh and s["size"] >= 1024 and s["type_raw"] != 8:
-            ff.append(finding("ELF-018", s["name"] + " entropy " + str(s["entropy"]), where="section " + s["name"]))
+        # debug data is stored compressed (0x800) and never loaded
+        if s["entropy"] >= thresh and s["size"] >= 1024 and s["type_raw"] not in _DENSE and s["flags_raw"] & SHF_ALLOC and not s["flags_raw"] & 0x800:
+            code = bool(s["flags_raw"] & SHF_EXECINSTR)
+            ff.append(finding("ELF-018", s["name"] + " entropy " + str(s["entropy"]), where="section " + s["name"],
+                              severity=None if code else "low" if s["name"] in (".rodata", ".data") else "medium"))        # tables look like that
     if not r.get("sections"):
         for s in r.get("segments", []):
             if s["type_raw"] == 1 and s["entropy"] >= thresh and s["filesz"] >= 1024:

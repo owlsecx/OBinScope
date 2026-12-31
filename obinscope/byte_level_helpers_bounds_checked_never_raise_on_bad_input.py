@@ -130,6 +130,20 @@ def fuzzy_summary(data: bytes) -> Dict[str, Any]:
     }
 
 
+# names inside a program are bytes of a stranger: shown as codes, or they could steer the terminal
+_VISIBLE = {c: f"\\x{c:02x}" for c in [*range(32), *range(127, 160)]}
+_VISIBLE.update({c: f"\\u{c:04x}" for c in [0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A), *range(0xD800, 0xE000)]})
+
+def plain(value: Any) -> Any:
+    """Text without control characters, at any depth of a report."""
+    if isinstance(value, str):
+        return value if value.isascii() and value.isprintable() else value.translate(_VISIBLE)
+    if isinstance(value, dict):
+        return {plain(k) if isinstance(k, str) else k: plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [plain(v) for v in value]
+    return value
+
 def human_size(n: int) -> str:
     f = float(n)
     for unit in ("B", "KB", "MB", "GB"):

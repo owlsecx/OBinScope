@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
 import re
-import subprocess
-import sys
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
+from urllib.parse import quote
 
-from . import __version__, __website__
+from .identity import __author__, __version__, __website__
+from .htmlkit import html_chip, html_page, html_search, html_table, html_tiles
 from .analysis_engine import grade_color
 from .ansi_colour_system import C, _strip_ansi, color
 from .byte_level_helpers_bounds_checked_never_raise_on_bad_input import entropy_colored, entropy_label, human_size, sparkline
@@ -154,7 +156,7 @@ def render_iocs(rep: Dict[str, Any], limit: int = 10) -> None:
     any_ = False
     labels = [("urls", "URLs"), ("ips", "IPv4"), ("domains", "Domains"), ("emails", "E-mails"),
               ("onion", "Onion"), ("registry", "Registry"), ("persistence_keys", "Autorun keys"),
-              ("suspicious_paths", "Susp. paths"), ("commands", "Commands"), ("wallets", "Wallets"),
+              ("suspicious_paths", "Susp. paths"), ("commands", "Commands"), ("shell_commands", "Shell calls"), ("wallets", "Wallets"),
               ("anti_analysis", "Anti-analysis"), ("base64", "Base64 blobs")]
     section("IOCs from " + str(rep.get("strings_total", 0)) + " extracted strings")
     for key, lab in labels:
@@ -205,6 +207,9 @@ def render_verdict(rep: Dict[str, Any]) -> None:
     g = v.get("grade", "?")
     vclr = C.RED + C.BOLD if "MALICIOUS" in v.get("verdict", "") else \
         C.ORANGE if "SUSPICIOUS" in v.get("verdict", "") else C.GREEN
+    if rep.get("error") or v.get("level") == "unknown":
+        print("  │ " + color("NOT JUDGED — " + (rep.get("error") or "no executable format known here"), C.ORANGE))
+        return
     print("  │ Grade     " + grade_color(g).ljust(4) + "   " + score_bar(v.get("safety", 0)) +
           "  safety " + str(v.get("safety", 0)) + "/100")
     print("  │ Suspicion " + str(v.get("suspicion", 0)) + "/100")
@@ -215,7 +220,7 @@ def render_verdict(rep: Dict[str, Any]) -> None:
     for c_ in v.get("combos", []):
         print("  │ " + color("⚑ " + c_, C.RED))
     if rep.get("parsed", {}).get("warnings"):
-        for wmsg in rep["parsed"]["warnings"][:6]:
+        for wmsg in rep["parsed"]["warnings"]:
             print("  │ " + color("parser: " + wmsg, C.ORANGE))
 
 
@@ -239,11 +244,11 @@ def render_report(rep: Dict[str, Any], min_sev: str = "info", verbose: bool = Tr
 def render_batch_summary(reps: List[Dict[str, Any]]) -> None:
     print_header("Batch Summary — " + str(len(reps)) + " file(s)")
     rows = []
-    for r_ in sorted(reps, key=lambda x: x.get("verdict", {}).get("safety", 100)):
+    for r_ in sorted(reps, key=lambda x: -1 if x.get("error") else x["verdict"]["safety"] if x["verdict"]["safety"] is not None else 101):
         v = r_.get("verdict", {})
         cnt = v.get("counts", {})
         rows.append([Path(r_["file"]).name[:34], (r_.get("format") or "?").upper(),
-                     grade_color(v.get("grade", "?")), str(v.get("suspicion", 0)),
+                     grade_color(v.get("grade", "?")), "-" if v.get("suspicion") is None else str(v["suspicion"]),
                      str(cnt.get("critical", 0)) + "/" + str(cnt.get("high", 0)) + "/" + str(cnt.get("medium", 0)),
                      r_.get("error") or v.get("verdict", "")[:28]])
     table(["File", "Fmt", "Grade", "Susp", "C/H/M", "Verdict"], rows)
@@ -269,9 +274,11 @@ def report_to_txt(reps: List[Dict[str, Any]], min_sev: str = "info") -> str:
         for k, h in r_.get("hashes", {}).items():
             out.write(k.upper().ljust(9) + ": " + h + "\n")
         out.write("ENTROPY  : " + str(r_.get("fuzzy", {}).get("overall_entropy", "")) + "\n")
-        out.write("GRADE    : " + v.get("grade", "?") + "  (safety " + str(v.get("safety", 0)) +
-                  "/100, suspicion " + str(v.get("suspicion", 0)) + "/100)\n")
+        out.write("GRADE    : " + v.get("grade", "?") + ("" if v.get("safety") is None else "  (safety " + str(v["safety"]) +
+                  "/100, suspicion " + str(v["suspicion"]) + "/100)") + "\n")
         out.write("VERDICT  : " + v.get("verdict", "") + "\n")
+        for wmsg in r_.get("parsed", {}).get("warnings", []):
+            out.write("NOTE     : " + wmsg + "\n")
         for c_ in v.get("combos", []):
             out.write("  ! " + c_ + "\n")
         if r_.get("summary"):
@@ -295,11 +302,18 @@ def report_to_txt(reps: List[Dict[str, Any]], min_sev: str = "info") -> str:
             out.write("-" * 72 + "\nIOCS\n")
             for k, x in flat[:100]:
                 out.write("  " + k.ljust(10) + x + "\n")
+            if len(flat) > 100:
+                out.write("  … " + str(len(flat) - 100) + " more, see the JSON or HTML report\n")
+        if r_.get("want_strings"):
+            out.write("-" * 72 + "\nSTRINGS (" + str(len(r_["strings_sample"])) + " of " + str(r_["strings_total"]) + ")\n")
+            for x in r_["strings_sample"]:
+                out.write("  " + x + "\n")
     return out.getvalue()
 
 
 def _md_escape(s: str) -> str:
-    return s.replace("|", "\\|").replace("\n", " ")
+    """Text of a program must not become a link, a picture or a table cell."""
+    return re.sub(r"([\\`|<>\[\]!*_])", r"\\\1", str(s)).replace("\n", " ")
 
 
 def report_to_md(reps: List[Dict[str, Any]], min_sev: str = "info") -> str:
@@ -309,7 +323,7 @@ def report_to_md(reps: List[Dict[str, Any]], min_sev: str = "info") -> str:
     for r_ in reps:
         v = r_.get("verdict", {})
         lines.append("| " + _md_escape(Path(r_["file"]).name) + " | " + str(r_.get("format", "")).upper() +
-                     " | **" + v.get("grade", "?") + "** | " + str(v.get("suspicion", 0)) + " | " +
+                     " | **" + v.get("grade", "?") + "** | " + ("-" if v.get("suspicion") is None else str(v["suspicion"])) + " | " +
                      _md_escape(r_.get("error") or v.get("verdict", "")) + " |")
     for r_ in reps:
         if r_.get("error"):
@@ -324,14 +338,15 @@ def report_to_md(reps: List[Dict[str, Any]], min_sev: str = "info") -> str:
             lines += ["", "| Sev | ID | Finding | Detail | ATT&CK | Remediation |", "|---|---|---|---|---|---|"]
             for f in ff:
                 lines.append("| " + f["severity"] + " | " + f["id"] + " | " + _md_escape(f["title"]) + " | " +
-                             _md_escape(f["detail"][:120]) + " | " + f["mitre"] + " | " +
-                             _md_escape(f["remediation"][:140]) + " |")
+                             _md_escape(f["detail"]) + " | " + f["mitre"] + " | " +
+                             _md_escape(f["remediation"]) + " |")
     return "\n".join(lines) + "\n"
 
 
 def _jsonable(rep: Dict[str, Any]) -> Dict[str, Any]:
     r_ = dict(rep)
-    r_.pop("strings_sample", None)
+    if not r_.pop("want_strings", False):
+        r_.pop("strings_sample", None)
     return r_
 
 
@@ -345,6 +360,40 @@ def report_to_json(reps: List[Dict[str, Any]], min_sev: str = "info") -> str:
                        "reports": out}, indent=2, default=str)
 
 
+def _cell(value: Any) -> Any:
+    """A spreadsheet must not run what a name begins with."""
+    return "'" + value if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t") and len(value) > 1 else value
+
+def report_to_html(reps: List[Dict[str, Any]], min_sev: str = "info") -> str:
+    """Self-contained page; everything from the programs is escaped."""
+    level = {"malicious": "critical", "suspicious": "high", "low-risk": "low", "clean": "good", "unknown": "info"}
+    chip = lambda r_: (html_chip(r_.get("error") and "NOT CHECKED" or r_["verdict"]["verdict"], level[r_["verdict"]["level"]]), "")
+    body = html_tiles([("Files", len(reps), "")] + [(k.capitalize(), sum(r_["verdict"]["level"] == k for r_ in reps), "") for k in level]) + html_search("Filter by file, rule or text…")
+    if len(reps) > 1:
+        body += "<h2>Overview</h2>" + html_table(["Verdict", "Grade", "Suspicion", "File", "Format", "Note"], [
+            [chip(r_), r_["verdict"]["grade"], "-" if r_["verdict"]["suspicion"] is None else r_["verdict"]["suspicion"], r_["file"], r_["format"], r_.get("error", "")] for r_ in reps], True)
+    for r_ in reps:
+        body += "<h2>" + html.escape(r_["file"]) + "</h2>"
+        if r_.get("error"):
+            body += "<p>" + html.escape(r_["error"]) + "</p>"
+            continue
+        v = r_["verdict"]
+        facts = [["Verdict", chip(r_)], ["Grade", v["grade"]], ["Size", human_size(r_["size"])], ["Entropy", r_["fuzzy"]["overall_entropy"]]]
+        facts += [["Why", c] for c in v["combos"]] + [["Note", w] for w in r_["parsed"].get("warnings", [])]
+        facts += [[k.upper(), h] for k, h in r_["hashes"].items()] + [[k, x] for k, x in r_["summary"].items()]
+        body += html_table(["", ""], facts)
+        ff = _plain_findings(r_, min_sev)
+        body += "<h3>Findings</h3>" + (html_table(["Severity", "Rule", "Finding", "Detail", "Evidence", "ATT&CK", "What to do"], [
+            [(html_chip(f["severity"].upper(), f["severity"]), ""), f["id"], f["title"], f["detail"], f["evidence"], f["mitre"], f["remediation"]] for f in ff], True) if ff else "<p>none</p>")
+        found = [[k.replace("_", " "), x] for k, xs in r_["iocs"].items() for x in xs]
+        if found:
+            body += "<h3>Found in the strings</h3>" + html_table(["Kind", "Text"], found[:2000], True)
+            if len(found) > 2000:
+                body += f"<p>{len(found) - 2000:,} more, see the JSON report</p>"
+        if r_.get("want_strings"):
+            body += "<h3>Strings</h3>" + html_table(["Text"], [[x] for x in r_["strings_sample"][:5000]], True)
+    return html_page("OBinScope", __version__, f"{__author__} · {__website__}", "Static analysis of programs", [("Generated", stamp())], body)
+
 def report_to_csv(reps: List[Dict[str, Any]], min_sev: str = "info") -> str:
     buf = io.StringIO()
     wr = csv.writer(buf)
@@ -355,10 +404,10 @@ def report_to_csv(reps: List[Dict[str, Any]], min_sev: str = "info") -> str:
         ff = _plain_findings(r_, min_sev) or [{"severity": "", "id": "", "title": "", "detail": r_.get("error", ""),
                                               "evidence": "", "mitre": "", "capec": "", "remediation": ""}]
         for f in ff:
-            wr.writerow([r_["file"], r_.get("format", ""), r_.get("hashes", {}).get("sha256", ""),
-                         v.get("grade", ""), v.get("suspicion", ""), v.get("verdict", ""),
+            wr.writerow([_cell(x) for x in [r_["file"], r_.get("format", ""), r_.get("hashes", {}).get("sha256", ""),
+                         v.get("grade", ""), "" if v.get("suspicion") is None else v["suspicion"], v.get("verdict", ""),
                          f["severity"], f["id"], f["title"], f["detail"], f["evidence"],
-                         f["mitre"], f["capec"], f["remediation"]])
+                         f["mitre"], f["capec"], f["remediation"]]])
     return buf.getvalue()
 
 
@@ -381,7 +430,7 @@ def report_to_sarif(reps: List[Dict[str, Any]], min_sev: str = "info") -> str:
                                    "security-severity": str({"critical": 9.5, "high": 8.0, "medium": 5.5,
                                                              "low": 3.0, "info": 0.0}[f["severity"]])},
                 }
-            uri = Path(r_["file"]).as_posix()
+            uri = quote(Path(r_["file"]).as_posix())
             results.append({
                 "ruleId": f["id"], "level": _SARIF_LEVEL.get(f["severity"], "note"),
                 "message": {"text": f["title"] + (": " + f["detail"] if f["detail"] else "")},
@@ -401,7 +450,7 @@ def report_to_sarif(reps: List[Dict[str, Any]], min_sev: str = "info") -> str:
 
 EXPORTERS = {"txt": (report_to_txt, ".txt"), "md": (report_to_md, ".md"),
              "json": (report_to_json, ".json"), "csv": (report_to_csv, ".csv"),
-             "sarif": (report_to_sarif, ".sarif")}
+             "sarif": (report_to_sarif, ".sarif"), "html": (report_to_html, ".html")}
 
 
 def _safe_name(path: str) -> str:
@@ -409,6 +458,7 @@ def _safe_name(path: str) -> str:
 
 
 def offer_save(result: str, default_name: str, ask_first: bool = True) -> None:
+    """Ask user where to save the result with full path control."""
     print()
     if ask_first:
         save_r = input(color("  [»] Save to file? [y/N]: ", C.YELLOW)).strip().lower()
@@ -441,7 +491,7 @@ def offer_save(result: str, default_name: str, ask_first: bool = True) -> None:
             err("No path entered."); return
         custom_p = Path(custom).expanduser()
         if custom_p.suffix and not custom_p.is_dir():
-            _write_file(custom_p, result)
+            _write_asked(custom_p, result)
             return
         base_dir = custom_p
     else:
@@ -450,6 +500,10 @@ def offer_save(result: str, default_name: str, ask_first: bool = True) -> None:
     fname_r = input(color(f"  [»] Filename [{default_name}]: ", C.CYAN)).strip()
     fname   = fname_r if fname_r else default_name
     target  = base_dir / fname
+    _write_asked(target, result)
+
+def _write_asked(target: Path, result: str) -> None:
+    """Never replaces a file without a yes."""
     if target.exists():
         ow = input(color(f"  [!] File exists: {target}. Overwrite? [y/N]: ", C.ORANGE)).strip().lower()
         if ow != "y":
@@ -457,11 +511,16 @@ def offer_save(result: str, default_name: str, ask_first: bool = True) -> None:
             return
     _write_file(target, result)
 
+def write_private(target: Path, text: str) -> None:
+    """Reports name files and paths of the owner: only for the owner."""
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
+        f.write(text)
 
 def _write_file(target: Path, result: str) -> bool:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(result), encoding="utf-8")
+        write_private(target, str(result))
         ok(f"Saved → {color(str(target.resolve()), C.CYAN)}")
         info(f"Size: {target.stat().st_size:,} bytes")
         return True
@@ -470,7 +529,6 @@ def _write_file(target: Path, result: str) -> bool:
     except OSError as e:
         err(f"OS error saving file: {e}")
     return False
-
 
 def offer_export(reports: List[Dict[str, Any]], label: str = "") -> None:
     if not reports:
@@ -484,47 +542,12 @@ def offer_export(reports: List[Dict[str, Any]], label: str = "") -> None:
     print(f"  {color('[3]', C.GREEN)}  JSON")
     print(f"  {color('[4]', C.GREEN)}  CSV")
     print(f"  {color('[5]', C.GREEN)}  SARIF 2.1.0")
+    print(f"  {color('[6]', C.GREEN)}  HTML")
     fmt = input(color("  [»] Format [1]: ", C.CYAN)).strip() or "1"
-    key = {"1": "txt", "2": "md", "3": "json", "4": "csv", "5": "sarif"}.get(fmt, "txt")
+    key = {"1": "txt", "2": "md", "3": "json", "4": "csv", "5": "sarif", "6": "html"}.get(fmt, "txt")
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     base = "obinscope-" + (label or _safe_name(reports[0]["file"])) + "-" + ts
     fn, ext = EXPORTERS[key]
     offer_save(fn(reports, CONFIG.get("min_severity", "info")), base + ext, ask_first=False)
 
 
-def offer_clipboard(result: str) -> None:
-    if not CONFIG.get("clipboard", True):
-        return
-    cp = input(color("  [»] Copy to clipboard? [y/N]: ", C.YELLOW)).strip().lower()
-    if cp != "y":
-        return
-    text = result
-    try:
-        if sys.platform == "darwin":
-            subprocess.run("pbcopy", input=text.encode(), check=True,
-                           capture_output=True, timeout=5)
-        elif sys.platform.startswith("linux"):
-            try:
-                subprocess.run(
-                    ["xclip", "-selection", "clipboard"],
-                    input=text.encode(), check=True, capture_output=True, timeout=5
-                )
-            except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                try:
-                    subprocess.run(
-                        ["xsel", "--clipboard", "--input"],
-                        input=text.encode(), check=True, capture_output=True, timeout=5
-                    )
-                except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                    subprocess.run(
-                        ["wl-copy"],
-                        input=text.encode(), check=True, capture_output=True, timeout=5
-                    )
-        elif sys.platform == "win32":
-            subprocess.run("clip", input=text.encode("utf-16-le"),
-                           check=True, shell=True, capture_output=True, timeout=5)
-        ok("Copied to clipboard.")
-    except subprocess.TimeoutExpired:
-        err("Clipboard timed out.")
-    except Exception as e:
-        err(f"Clipboard unavailable: {e}")

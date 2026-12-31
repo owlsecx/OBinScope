@@ -133,6 +133,13 @@ def pe_rva_to_offset(rva: int, sections: List[Dict[str, Any]], size_of_headers: 
     return None
 
 
+def _debug_types(b: Blob, rva: int, size: int, sections: List[Dict[str, Any]], soh: int) -> List[int]:
+    off = pe_rva_to_offset(rva, sections, soh) if rva else None
+    try:
+        return [b.u32(off + i * 28 + 12) for i in range(min(size // 28, 64))] if off is not None else []
+    except ParseError:
+        return []
+
 def _section_flags(ch: int) -> str:
     return ("R" if ch & SCN_READ else "-") + ("W" if ch & SCN_WRITE else "-") + \
            ("X" if ch & SCN_EXEC else "-")
@@ -555,7 +562,6 @@ def parse_pe(data: bytes) -> Dict[str, Any]:
                                   "type": "PKCS#7 SignedData" if ctype == 2 else hex(ctype),
                                   "in_bounds": sec_off_f + sec_sz <= len(data)}
                 blob = data[sec_off_f + 8:sec_off_f + sec_sz]
-                cns = re.findall(rb"\x06\x03\x55\x04\x03[\x0c\x13]([\x01-\x7f])", blob)
                 names: List[str] = []
                 for m in re.finditer(rb"\x06\x03\x55\x04\x03[\x0c\x13\x16]", blob):
                     p = m.end()
@@ -565,14 +571,18 @@ def parse_pe(data: bytes) -> Dict[str, Any]:
                         if nm and nm not in names:
                             names.append(nm)
                 r["signature"]["subjects"] = names[:6]
-                del cns
             except ParseError:
                 r["signature"] = {"offset": sec_off_f, "size": sec_sz, "in_bounds": False}
+        # 16: the time stamp is a hash of the content, so that builds can be repeated
+        r["repro"] = 16 in _debug_types(b, *dirs[6], secs, size_headers)
         clr_rva, _ = dirs[14]
         r["is_dotnet"] = bool(clr_rva)
         end_of_image = size_headers
         for s in secs:
             end_of_image = max(end_of_image, s["raw_ptr"] + s["raw_size"])
+        if ptr_sym == end_of_image and nsym and b.has(ptr_sym + nsym * 18, 4):
+            # symbol table of MinGW, followed by its names
+            end_of_image = min(len(data), ptr_sym + nsym * 18 + b.u32(ptr_sym + nsym * 18))
         if r["signature"] and r["signature"].get("in_bounds") and \
                 r["signature"]["offset"] >= end_of_image:
             ov_end = r["signature"]["offset"]
@@ -607,16 +617,20 @@ def pe_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
     opt = r.get("optional", {})
     # sections
     odd: List[str] = []
+    driver = opt.get("subsystem") == "Native (driver)"
     for s in secs:
         nm = s["name"]
         where = "section " + nm
-        if s["entropy"] >= thresh and s["raw_size"] >= 512:
-            ff.append(finding("PE-001", nm + " entropy " + str(s["entropy"]), "", where=where))
-        if s["characteristics"] & SCN_WRITE and s["characteristics"] & SCN_EXEC:
+        # pictures in resources are compressed; those are judged one by one
+        if s["entropy"] >= thresh and s["raw_size"] >= 512 and not (nm == ".rsrc" and r.get("resources")):
+            code = bool(s["characteristics"] & (SCN_EXEC | SCN_CODE))
+            ff.append(finding("PE-001", nm + " entropy " + str(s["entropy"]), "", where=where, severity=None if code or nm in PACKER_SECTIONS else "medium"))
+        # the start code of a driver lies in INIT, which is thrown away after loading
+        if s["characteristics"] & SCN_WRITE and s["characteristics"] & SCN_EXEC and not (driver and nm == "INIT"):
             ff.append(finding("PE-002", nm + " flags " + s["flags"], hex(s["characteristics"]), where=where))
         if nm in PACKER_SECTIONS:
-            ff.append(finding("PE-003", nm + " → " + PACKER_SECTIONS[nm], where=where))
-        elif nm not in STANDARD_SECTIONS and nm:
+            ff.append(finding("PE-003", nm + " → " + PACKER_SECTIONS[nm], where=where, severity="low" if PACKER_SECTIONS[nm] == "NSIS" else None))
+        elif nm not in STANDARD_SECTIONS and nm and not re.fullmatch(r"/\d+", nm):
             odd.append(nm)
         if s["raw_size"] == 0 and s["virtual_size"] >= 0x1000 and s["characteristics"] & SCN_EXEC:
             ff.append(finding("PE-024", nm + " raw=0 virtual=" + hex(s["virtual_size"]), where=where))
@@ -631,7 +645,7 @@ def pe_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
         last = secs[-1]["name"]
         if not ep_sec:
             ff.append(finding("PE-016", "EP " + hex(ep) + " is not inside any section"))
-        elif ep_sec != first_code and (ep_sec == last or ep_sec not in (".text", "CODE", ".itext")):
+        elif ep_sec != first_code and not (driver and ep_sec in ("INIT", "PAGE")) and (ep_sec == last or ep_sec not in (".text", "CODE", ".itext")):
             ep_s = next((s for s in secs if s["name"] == ep_sec), None)
             sev = "high" if ep_s and ep_s["characteristics"] & SCN_WRITE else "medium"
             ff.append(finding("PE-016", "EP " + hex(ep) + " in section " + ep_sec, severity=sev))
@@ -650,7 +664,7 @@ def pe_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
     if ({"WriteProcessMemory"} <= inj and ({"CreateRemoteThread", "CreateRemoteThreadEx",
         "NtCreateThreadEx", "RtlCreateUserThread", "QueueUserAPC", "SetThreadContext"} & inj)):
         ff.append(finding("PE-004", "Injection chain imported", ", ".join(sorted(inj))))
-    elif len(inj) >= 3:
+    elif inj & {"WriteProcessMemory", "NtWriteVirtualMemory", "NtMapViewOfSection"} and len(inj) >= 3:
         ff.append(finding("PE-004", "Several injection primitives", ", ".join(sorted(inj)), severity="high"))
     dyn = set(hits.get("dynamic", []))
     if "GetProcAddress" in dyn and dyn & {"LoadLibraryA", "LoadLibraryW", "LoadLibraryExA",
@@ -660,7 +674,7 @@ def pe_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
     strong_ad = [a for a in ad if a not in ("GetTickCount", "QueryPerformanceCounter", "FindWindowA",
                                             "FindWindowW", "OutputDebugStringA", "OutputDebugStringW")]
     if strong_ad:
-        ff.append(finding("PE-006", "", ", ".join(sorted(ad))))
+        ff.append(finding("PE-006", "", ", ".join(sorted(ad)), severity="medium" if set(strong_ad) - {"IsDebuggerPresent"} else None))
     if hits.get("crypto"):
         ff.append(finding("PE-007", "", ", ".join(sorted(hits["crypto"]))))
     kl = set(hits.get("keylog", []))
@@ -673,12 +687,12 @@ def pe_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
         ff.append(finding("PE-026", "", ", ".join(sorted(hits["privilege"]))))
     pers = set(hits.get("persistence", []))
     if pers & {"CreateServiceA", "CreateServiceW", "RegSetValueExA", "RegSetValueExW"}:
-        ff.append(finding("PE-027", "", ", ".join(sorted(pers))))
+        ff.append(finding("PE-027", "", ", ".join(sorted(pers)), severity="medium" if pers & {"CreateServiceA", "CreateServiceW"} else None))
     if "coff" in r and not r.get("is_dotnet"):
         if not r.get("imports") and not r.get("delay_imports"):
-            ff.append(finding("PE-011", "Import directory empty or absent"))
+            ff.append(finding("PE-011", "Import directory empty or absent", severity="low" if r.get("is_dll") and not opt.get("entry_point") else None))
         elif len(flat) <= 6:
-            ff.append(finding("PE-010", str(len(flat)) + " imported function(s)", ", ".join(flat[:8])))
+            ff.append(finding("PE-010", str(len(flat)) + " imported function(s)", ", ".join(flat[:8]), severity="low" if r.get("is_dll") else None))
     # mitigations
     dc = opt.get("dll_characteristics_raw", 0)
     if "optional" in r and opt.get("subsystem") not in ("Native (driver)",):
@@ -692,7 +706,9 @@ def pe_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
     ts = r.get("coff", {}).get("timestamp", None)
     if ts is not None:
         now = int(time.time())
-        if ts == 0 or ts > now + 86400 or ts < 631152000:  # before 1990
+        if r.get("repro"):
+            pass
+        elif ts == 0 or ts > now + 86400 or ts < 631152000:  # before 1990
             ff.append(finding("PE-015", "TimeDateStamp=" + hex(ts) + " (" + ts_to_str(ts) + ")"))
     # checksum
     calc = r.get("checksum_calc")
@@ -721,7 +737,7 @@ def pe_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
     # overlay
     ov = r.get("overlay")
     if ov and ov["size"] >= 512:
-        sev = "high" if ov["entropy"] >= 7.5 and ov["size"] >= 4096 else None
+        sev = None                              # installers and bundled Python programs have one too
         if ov["starts_with"].startswith("4d5a"):
             sev = "high"
         ff.append(finding("PE-012", human_size(ov["size"]) + " at " + hex(ov["offset"]) +

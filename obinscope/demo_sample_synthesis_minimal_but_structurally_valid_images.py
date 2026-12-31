@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .configuration import usable
 import shutil
 import struct
 import tempfile
@@ -369,7 +370,7 @@ def run_demo(interactive: bool = False, keep: bool = False) -> int:
                 ok_n += 1
                 ok(nm + " → " + ", ".join(need))
         info("Self-test: " + str(ok_n) + " passed, " + str(fail_n) + " missed (best-effort)")
-        return 0 if fail_n == 0 else 2
+        return 0 if fail_n == 0 else 3
     finally:
         if keep:
             info("Samples kept in " + str(td))
@@ -385,7 +386,7 @@ class _NullCtx:
 
 from typing import Any, Dict, List, Optional
 
-from . import __author__, __version__, __website__
+from .identity import __author__, __version__, __website__
 from .analysis_engine import analyze_file, iter_targets, scan_many
 from .app import __edition__
 from .byte_level_helpers_bounds_checked_never_raise_on_bad_input import sparkline
@@ -411,7 +412,11 @@ def _ask_path(prompt: str = "File or directory to analyze") -> Optional[str]:
 
 
 def _analyze_with_spinner(path: str) -> List[Dict[str, Any]]:
-    targets = iter_targets(path, CONFIG.get("recursive", True))
+    targets, other, unread = iter_targets(path, CONFIG.get("recursive", True))
+    for u in unread:
+        warn("Not read: " + u)
+    if other:
+        info(str(other) + " file(s) are no programs and were left out.")
     if not targets:
         warn("No analyzable files found at that path.")
         return []
@@ -485,6 +490,7 @@ def module_strings() -> None:
     try:
         render_strings(rep, int(n))
     except ValueError:
+        warn("Not a number, 25 are shown.")
         render_strings(rep, 25)
     offer_export([rep])
 
@@ -504,6 +510,9 @@ def module_entropy() -> None:
     section("Entropy profile (per 4 KiB window)")
     print("  │ " + color(sparkline(rep.get("entropy_profile", []), 8.0), C.CYAN))
     render_sections(rep)
+    if rep["verdict"]["level"] == "unknown":
+        warn("No executable format known here — high entropy only says that it is compressed or encrypted.")
+        return
     pk = [f for f in rep.get("findings", []) if f["id"] in ("PE-001", "ELF-018", "GEN-003",
                                                             "PE-029", "PE-003", "ELF-015")]
     if pk:
@@ -544,6 +553,8 @@ def module_settings() -> None:
         if ch in ("B", ""):
             return
         if ch == "R":
+            if not confirm("Reset all settings?"):
+                continue
             CONFIG.clear()
             CONFIG.update(_DEFAULT_CONFIG)
             save_config(CONFIG)
@@ -566,15 +577,13 @@ def module_settings() -> None:
         else:
             v = ask("New value for " + k, str(cur))
             try:
-                if isinstance(cur, float):
-                    CONFIG[k] = float(v)
-                elif isinstance(cur, int):
-                    CONFIG[k] = int(v)
-                else:
-                    CONFIG[k] = v
+                new = float(v) if isinstance(cur, float) else int(v) if isinstance(cur, int) else v
             except ValueError:
-                err("Invalid value.")
+                new = None
+            if new is None or not usable(k, new):
+                err("Invalid value, " + str(cur) + " stays.")
                 continue
+            CONFIG[k] = new
             if k == "save_dir":
                 try:
                     Path(CONFIG[k]).expanduser().mkdir(parents=True, exist_ok=True)
@@ -598,7 +607,7 @@ def module_about() -> None:
                "Mach-O headers by hand with the Python struct module to surface packers, "
                "injection and persistence capabilities, missing exploit mitigations, "
                "high-entropy/packed sections, embedded payloads and string-based IOCs, then "
-               "assigns a verdict and an A+…F grade with MITRE ATT&CK / CAPEC tags.", 6, C.WHITE)
+               "assigns a verdict (how suspicious) and an A+…F grade (that and how well protected) with MITRE ATT&CK / CAPEC tags.", 6, C.WHITE)
     print()
     section("Ethics & safety")
     hint("STRICTLY read-only: OBinScope never executes, loads, maps or debugs a binary.")

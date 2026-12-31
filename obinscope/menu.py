@@ -4,7 +4,7 @@ import sys
 import time
 
 from . import app as ui
-from . import __website__
+from .identity import __website__
 from .ansi_colour_system import C, clear, color, pause, terminal_width
 from .demo_sample_synthesis_minimal_but_structurally_valid_images import module_about, module_analyze, module_demo, module_entropy, module_rules, module_settings, module_strings, module_verdict
 from .ui_primitives import banner, err, warn
@@ -50,7 +50,7 @@ def main_menu() -> None:
             except KeyboardInterrupt:
                 warn("Operation cancelled.")
             except EOFError:
-                print()
+                raise
             pause()
         else:
             err("Unknown option '" + choice + "'.")

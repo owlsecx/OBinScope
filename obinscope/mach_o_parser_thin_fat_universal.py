@@ -60,7 +60,7 @@ MACHO_SUSP_SYMS = {
     "_execv": "exec", "_popen": "exec", "_posix_spawn": "exec",
     "_dlopen": "dynamic", "_dlsym": "dynamic", "_task_for_pid": "tamper",
     "_mach_vm_write": "tamper", "_vm_protect": "tamper", "_mach_vm_protect": "tamper",
-    "_thread_create_running": "tamper", "_sysctl": "antidebug", "_NSCreateObjectFileImageFromMemory": "tamper",
+    "_thread_create_running": "tamper", "_NSCreateObjectFileImageFromMemory": "tamper",
     "_setuid": "privilege", "_AuthorizationExecuteWithPrivileges": "privilege", "_CGEventTapCreate": "keylog",
     "_IOHIDManagerCreate": "keylog", "_socket": "network", "_connect": "network",
 }
@@ -269,7 +269,7 @@ def macho_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
         elif s["maxprot_raw"] & VM_PROT_WRITE and s["maxprot_raw"] & VM_PROT_EXEC and \
                 s["name"] not in ("__PAGEZERO",) and r.get("is64") and s["filesize"]:
             ff.append(finding("MACHO-003", s["name"] + " maxprot " + s["maxprot"] + tag,
-                              severity="medium", where="segment " + s["name"]))
+                              severity="low", where="segment " + s["name"]))        # usual before macOS 10.15
         for sec in s.get("sections", []):
             if sec["entropy"] >= thresh and sec["size"] >= 1024:
                 ff.append(finding("GEN-003", s["name"] + "," + sec["name"] + " entropy " +
@@ -282,14 +282,12 @@ def macho_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
     enc = r.get("encryption")
     if enc and enc.get("cryptid"):
         ff.append(finding("MACHO-007", "cryptid=" + str(enc["cryptid"]) + " size " + str(enc["cryptsize"]) + tag))
-    risky = [d for d in r.get("dylibs", []) if not d.startswith(("/usr/lib/", "/System/", "@rpath/",
-                                                                  "@executable_path/", "@loader_path/",
-                                                                  "/Library/Frameworks/"))]
-    risky += [d for d in r.get("dylibs", []) if d.startswith(("/tmp", "/Users/", "/private/tmp"))]
+    risky = [d for d in r.get("dylibs", []) if not d.startswith(("/", "@")) or d.startswith(("/tmp", "/Users/", "/private/tmp", "/var/tmp"))]
     if risky:
         ff.append(finding("MACHO-004", ", ".join(sorted(set(risky))[:6]) + tag))
-    if r.get("weak_dylibs"):
-        ff.append(finding("MACHO-005", ", ".join(r["weak_dylibs"][:6]) + tag))
+    weak = [d for d in r.get("weak_dylibs", []) if not d.startswith(("/usr/lib/", "/System/"))]
+    if weak:
+        ff.append(finding("MACHO-005", ", ".join(weak[:6]) + tag))
     bad_rp = [p for p in r.get("rpaths", []) if not p.startswith(("/", "@executable_path", "@loader_path"))
               or p.startswith(("/tmp", "/private/tmp", "/Users/Shared"))]
     if bad_rp:
@@ -303,6 +301,7 @@ def macho_findings(r: Dict[str, Any], thresh: float) -> List[Dict[str, str]]:
     strong = [s for k, v in hits.items() if k in ("antidebug", "exec", "tamper", "keylog", "privilege")
               for s in v]
     if strong:
-        sev = "high" if len(hits) >= 3 else None
+        sharp = {"antidebug", "tamper", "keylog"} & set(hits)
+        sev = "high" if len(sharp) > 1 else "medium" if sharp else None
         ff.append(finding("MACHO-008", tag.strip(), ", ".join(sorted(strong)), severity=sev))
     return ff
