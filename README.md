@@ -72,7 +72,7 @@ OBinScope.
 ## 📥 Install / Download
 
 **Prebuilt Linux x86-64 binary** — download `OBinScope` from the
-[v1.0 release](https://github.com/owlsecx/OBinScope/releases/tag/v2.0.0):
+[v2.0.0 release](https://github.com/owlsecx/OBinScope/releases/tag/v2.0.0):
 
 ```bash
 chmod +x OBinScope
